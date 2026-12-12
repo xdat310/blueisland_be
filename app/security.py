@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from typing import Optional
 import bcrypt
 from jose import JWTError, jwt
 from fastapi import Depends, HTTPException
@@ -10,6 +11,7 @@ from app.models import User
 
 ALGORITHM = "HS256"
 oauth2 = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
+oauth2_optional = OAuth2PasswordBearer(tokenUrl="/api/auth/login", auto_error=False)
 
 
 def hash_password(password: str) -> str:
@@ -41,6 +43,20 @@ def current_user(token: str = Depends(oauth2), db: Session = Depends(get_db)) ->
     user = db.get(User, user_id)
     if not user or not user.is_active:
         raise error
+    return user
+
+
+def optional_current_user(token: Optional[str] = Depends(oauth2_optional), db: Session = Depends(get_db)) -> Optional[User]:
+    if not token:
+        return None
+    try:
+        payload = jwt.decode(token, settings.secret_key, algorithms=[ALGORITHM])
+        user_id = int(payload.get("sub", "0"))
+    except (JWTError, ValueError):
+        return None
+    user = db.get(User, user_id)
+    if not user or not user.is_active:
+        return None
     return user
 
 

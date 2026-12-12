@@ -5,7 +5,7 @@ class Settings(BaseSettings):
     app_name: str = "BlueIsland Coffee API"
     api_prefix: str = "/api"
     secret_key: str = "change-me-before-deployment"
-    access_token_expire_minutes: int = 480
+    access_token_expire_minutes: int = 10080
     mysql_host: str = "127.0.0.1"
     mysql_port: int = 3306
     mysql_database: str = "blueisland_cafe"

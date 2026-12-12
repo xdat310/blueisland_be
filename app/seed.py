@@ -1,5 +1,5 @@
 from sqlalchemy.orm import Session
-from app.models import Category, Product, User
+from app.models import Category, Product, Topping, User
 from app.security import hash_password
 
 CATEGORIES = {
@@ -29,4 +29,12 @@ def seed_database(db: Session):
         db.add(User(username="admin", full_name="Quản trị viên BlueIsland", email="admin@blueisland.local", password_hash=hash_password("Admin@123"), role="admin", employee_code="BI-ADMIN"))
     if not db.query(User).filter_by(username="staff").first():
         db.add(User(username="staff", full_name="Nhân viên BlueIsland", email="staff@blueisland.local", password_hash=hash_password("Staff@123"), role="staff", employee_code="BI-001"))
+    if not db.query(Topping).first():
+        for name, price in [
+            ("Trân châu trắng", 5000),
+            ("Thạch dừa", 5000),
+            ("Kem cheese", 8000),
+            ("Đào miếng", 10000),
+        ]:
+            db.add(Topping(name=name, price=price, is_available=True))
     db.commit()

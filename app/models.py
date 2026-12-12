@@ -15,6 +15,7 @@ class User(Base):
     role: Mapped[str] = mapped_column(Enum("admin", "staff", "customer", name="user_role"), default="staff")
     employee_code: Mapped[Optional[str]] = mapped_column(String(30), unique=True, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    salary: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, server_default=func.now())
 
 
@@ -85,4 +86,32 @@ class StaffShift(Base):
     cash_total: Mapped[int] = mapped_column(Integer, default=0)
     transfer_total: Mapped[int] = mapped_column(Integer, default=0)
     staff: Mapped["User"] = relationship()
+
+
+class StoreSetting(Base):
+    __tablename__ = "store_settings"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    store_name: Mapped[str] = mapped_column(String(120), default="BlueIsland Coffee")
+    address: Mapped[str] = mapped_column(String(255), default="Khuôn viên Trường ĐH Thăng Long, Đường Nghiêm Xuân Yêm, Đại Kim, Hoàng Mai, Hà Nội")
+    phone: Mapped[str] = mapped_column(String(30), default="0901 234 567")
+    email: Mapped[str] = mapped_column(String(120), default="tlu@blueisland.vn")
+    open_hours: Mapped[str] = mapped_column(String(120), default="07:00 - 21:30")
+    sunday_hours: Mapped[str] = mapped_column(String(120), default="08:00 - 21:00")
+    table_count: Mapped[int] = mapped_column(Integer, default=15)
+    size_l_surcharge: Mapped[int] = mapped_column(Integer, default=5000)
+    student_discount_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    student_discount_percent: Mapped[int] = mapped_column(Integer, default=10)
+    bank_code: Mapped[str] = mapped_column(String(30), default="MB")
+    bank_name: Mapped[str] = mapped_column(String(120), default="MB Bank (Quân Đội)")
+    bank_account: Mapped[str] = mapped_column(String(50), default="999988886666")
+    bank_owner: Mapped[str] = mapped_column(String(120), default="BLUEISLAND COFFEE")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now, server_default=func.now())
+
+
+class Topping(Base):
+    __tablename__ = "toppings"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(120), index=True)
+    price: Mapped[int] = mapped_column(Integer, default=0)
+    is_available: Mapped[bool] = mapped_column(Boolean, default=True)
 

@@ -8,9 +8,9 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
 from app.config import settings
 from app.database import Base, SessionLocal, engine, get_db
-from app.models import CafeOrder, Category, OrderItem, Product, StaffShift, User
+from app.models import CafeOrder, Category, OrderItem, Product, StaffShift, StoreSetting, Topping, User
 from app.schemas import LoginInput, OrderInput, ProductInput, StatusInput, TokenOut, UserOut
-from app.security import current_user, make_token, require_admin, verify_password, hash_password
+from app.security import current_user, make_token, optional_current_user, require_admin, verify_password, hash_password
 from app.seed import seed_database
 
 app = FastAPI(title=settings.app_name, version="1.0.0", description="API quản lý quán café BlueIsland")
@@ -119,7 +119,7 @@ def delete_product(product_id: int, db: Session = Depends(get_db), _: User = Dep
 
 
 @app.post("/api/orders", status_code=201)
-def create_order(payload: OrderInput, db: Session = Depends(get_db)):
+def create_order(payload: OrderInput, db: Session = Depends(get_db), user: Optional[User] = Depends(optional_current_user)):
     if payload.order_type not in ("dine-in", "takeaway") or payload.payment_method not in ("cash", "transfer"):
         raise HTTPException(422, "Loại đơn hoặc phương thức thanh toán không hợp lệ")
     ids = {line.product_id for line in payload.items}
@@ -136,7 +136,7 @@ def create_order(payload: OrderInput, db: Session = Depends(get_db)):
         address=payload.address if payload.order_type == "takeaway" else None,
         phone_number=payload.phone_number if payload.order_type == "takeaway" else None,
         payment_method=payload.payment_method, cash_received=payload.cash_received, subtotal=subtotal,
-        discount=discount, total=total, status="waiting", staff_id=None)
+        discount=discount, total=total, status="waiting", staff_id=user.id if user else None)
     for line in payload.items:
         product = products[line.product_id]
         options_cost = sum(max(0, int(opt.get("price", 0))) for opt in line.options)
@@ -171,11 +171,13 @@ def track_orders(codes: str = Query(default="", max_length=1000), db: Session = 
 
 
 @app.patch("/api/orders/{order_id}/status")
-def set_order_status(order_id: int, payload: StatusInput, db: Session = Depends(get_db), _: User = Depends(current_user)):
+def set_order_status(order_id: int, payload: StatusInput, db: Session = Depends(get_db), user: User = Depends(current_user)):
     allowed = {"waiting", "preparing", "ready", "completed", "cancelled"}
     if payload.status not in allowed: raise HTTPException(422, "Trạng thái không hợp lệ")
     o = db.query(CafeOrder).options(joinedload(CafeOrder.staff), joinedload(CafeOrder.items)).get(order_id)
     if not o: raise HTTPException(404, "Không tìm thấy đơn")
+    if o.staff_id is None and user.role in ("staff", "admin"):
+        o.staff_id = user.id
     o.status = payload.status; db.commit(); db.refresh(o)
     return order_out(o)
 
@@ -223,7 +225,7 @@ def top_products(limit: int = Query(default=10, ge=1, le=50), db: Session = Depe
 
 @app.get("/api/admin/staff")
 def list_staff(db: Session = Depends(get_db), _: User = Depends(require_admin)):
-    return [{"id": u.id, "username": u.username, "full_name": u.full_name, "email": u.email, "role": u.role, "employee_code": u.employee_code, "is_active": u.is_active} for u in db.query(User).order_by(User.id).all()]
+    return [{"id": u.id, "username": u.username, "full_name": u.full_name, "email": u.email, "role": u.role, "employee_code": u.employee_code, "is_active": u.is_active, "salary": int(u.salary or 0)} for u in db.query(User).order_by(User.id).all()]
 
 
 @app.post("/api/admin/staff", status_code=201)
@@ -232,9 +234,10 @@ def create_staff(payload: dict, db: Session = Depends(get_db), _: User = Depends
     if any(not payload.get(k) for k in required): raise HTTPException(422, "username, full_name và password là bắt buộc")
     if payload.get("role", "staff") not in ("admin", "staff"): raise HTTPException(422, "role phải là admin hoặc staff")
     if db.query(User).filter_by(username=payload["username"]).first(): raise HTTPException(409, "Tên đăng nhập đã tồn tại")
-    u = User(username=payload["username"], full_name=payload["full_name"], email=payload.get("email"), employee_code=payload.get("employee_code"), role=payload.get("role", "staff"), password_hash=hash_password(payload["password"]))
+    salary_val = max(0, int(payload.get("salary") or 0))
+    u = User(username=payload["username"], full_name=payload["full_name"], email=payload.get("email"), employee_code=payload.get("employee_code"), role=payload.get("role", "staff"), salary=salary_val, password_hash=hash_password(payload["password"]))
     db.add(u); db.commit(); db.refresh(u)
-    return {"id": u.id, "username": u.username, "full_name": u.full_name, "role": u.role, "employee_code": u.employee_code}
+    return {"id": u.id, "username": u.username, "full_name": u.full_name, "role": u.role, "employee_code": u.employee_code, "salary": int(u.salary or 0)}
 
 
 @app.patch("/api/admin/staff/{user_id}/active")
@@ -253,6 +256,11 @@ def update_staff(user_id: int, payload: dict, db: Session = Depends(get_db), _: 
         u.full_name = str(payload["full_name"]).strip()
     if "email" in payload:
         u.email = str(payload["email"]).strip() or None
+    if "salary" in payload and payload["salary"] is not None:
+        try:
+            u.salary = max(0, int(payload["salary"]))
+        except (TypeError, ValueError):
+            raise HTTPException(422, "Mức lương không hợp lệ")
     if payload.get("password"):
         pw = str(payload["password"]).strip()
         if len(pw) < 4:
@@ -268,7 +276,22 @@ def update_staff(user_id: int, payload: dict, db: Session = Depends(get_db), _: 
         "role": u.role,
         "employee_code": u.employee_code,
         "is_active": u.is_active,
+        "salary": int(u.salary or 0),
     }
+
+
+@app.delete("/api/admin/staff/{user_id}")
+def delete_staff(user_id: int, db: Session = Depends(get_db), admin_user: User = Depends(require_admin)):
+    u = db.get(User, user_id)
+    if not u:
+        raise HTTPException(404, "Không tìm thấy tài khoản")
+    if u.id == admin_user.id or u.role == "admin":
+        raise HTTPException(400, "Không thể xoá tài khoản quản trị viên")
+    db.query(CafeOrder).filter(CafeOrder.staff_id == u.id).update({CafeOrder.staff_id: None})
+    db.query(StaffShift).filter(StaffShift.staff_id == u.id).delete()
+    db.delete(u)
+    db.commit()
+    return {"ok": True, "message": "Đã xoá tài khoản nhân viên"}
 
 
 @app.post("/api/admin/staff/{user_id}/reset-password")
@@ -353,16 +376,18 @@ def close_staff_shift(payload: dict, db: Session = Depends(get_db), user: User =
     else:
         started_at = datetime.combine(date.today(), time.min)
 
-    rows = (
-        db.query(CafeOrder)
-        .filter(
-            CafeOrder.staff_id == user.id,
-            CafeOrder.status != "cancelled",
-            CafeOrder.created_at >= started_at,
-            CafeOrder.created_at <= ended_at,
-        )
-        .all()
+    # Đếm đơn trong khung giờ ca: đơn do nhân viên này tạo + đơn khách đặt (khách vãng lai / khách đăng nhập)
+    other_staff_ids = [
+        uid for (uid,) in db.query(User.id).filter(User.role.in_(("staff", "admin")), User.id != user.id).all()
+    ]
+    q = db.query(CafeOrder).filter(
+        CafeOrder.status != "cancelled",
+        CafeOrder.created_at >= started_at,
+        CafeOrder.created_at <= ended_at,
     )
+    if other_staff_ids:
+        q = q.filter((CafeOrder.staff_id.is_(None)) | (~CafeOrder.staff_id.in_(other_staff_ids)))
+    rows = q.all()
     order_count = len(rows)
     cash_total = sum(o.total for o in rows if o.payment_method == "cash")
     transfer_total = sum(o.total for o in rows if o.payment_method == "transfer")
@@ -391,17 +416,25 @@ def close_staff_shift(payload: dict, db: Session = Depends(get_db), user: User =
 
 
 @app.get("/api/admin/shifts")
-def list_closed_shifts(db: Session = Depends(get_db), _: User = Depends(require_admin)):
-    rows = (
-        db.query(StaffShift)
-        .options(joinedload(StaffShift.staff))
-        .order_by(StaffShift.ended_at.desc())
-        .limit(100)
-        .all()
-    )
+def list_closed_shifts(
+    from_date: Optional[date] = None,
+    to_date: Optional[date] = None,
+    staff_id: Optional[int] = None,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    q = db.query(StaffShift).options(joinedload(StaffShift.staff))
+    if staff_id:
+        q = q.filter(StaffShift.staff_id == staff_id)
+    if from_date:
+        q = q.filter(StaffShift.started_at >= datetime.combine(from_date, time.min))
+    if to_date:
+        q = q.filter(StaffShift.started_at < datetime.combine(to_date + timedelta(days=1), time.min))
+    rows = q.order_by(StaffShift.ended_at.desc()).limit(500).all()
     return [
         {
             "id": sh.id,
+            "staff_id": sh.staff_id,
             "staff_code": (sh.staff.employee_code or sh.staff.username.upper()) if sh.staff else f"NV#{sh.staff_id}",
             "staff_name": sh.staff.full_name if sh.staff else "Nhân viên",
             "started_at": sh.started_at.isoformat() if sh.started_at else None,
@@ -414,16 +447,149 @@ def list_closed_shifts(db: Session = Depends(get_db), _: User = Depends(require_
     ]
 
 
+def _get_or_create_settings(db: Session) -> StoreSetting:
+    st = db.get(StoreSetting, 1)
+    if not st:
+        st = StoreSetting(id=1)
+        db.add(st)
+        db.commit()
+        db.refresh(st)
+    return st
+
+
+def _settings_out(st: StoreSetting):
+    return {
+        "storeName": st.store_name,
+        "address": st.address,
+        "phone": st.phone,
+        "email": st.email,
+        "openHours": st.open_hours,
+        "sundayHours": st.sunday_hours,
+        "tableCount": st.table_count,
+        "sizeLSurcharge": st.size_l_surcharge,
+        "studentDiscountEnabled": st.student_discount_enabled,
+        "studentDiscountPercent": st.student_discount_percent,
+        "bankCode": st.bank_code,
+        "bankName": st.bank_name,
+        "bankAccount": st.bank_account,
+        "bankOwner": st.bank_owner,
+    }
+
+
+@app.get("/api/settings")
+def get_public_settings(db: Session = Depends(get_db)):
+    return _settings_out(_get_or_create_settings(db))
+
+
+@app.put("/api/admin/settings")
+def update_admin_settings(payload: dict, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    st = _get_or_create_settings(db)
+    mapping = {
+        "storeName": "store_name",
+        "address": "address",
+        "phone": "phone",
+        "email": "email",
+        "openHours": "open_hours",
+        "sundayHours": "sunday_hours",
+        "tableCount": "table_count",
+        "sizeLSurcharge": "size_l_surcharge",
+        "studentDiscountEnabled": "student_discount_enabled",
+        "studentDiscountPercent": "student_discount_percent",
+        "bankCode": "bank_code",
+        "bankName": "bank_name",
+        "bankAccount": "bank_account",
+        "bankOwner": "bank_owner",
+    }
+    for key, attr in mapping.items():
+        if key in payload and payload[key] is not None:
+            val = payload[key]
+            if attr == "bank_account":
+                val = "".join(ch for ch in str(val) if ch.isalnum())
+                if not val:
+                    raise HTTPException(400, "Số tài khoản không hợp lệ")
+            elif attr == "bank_code":
+                val = str(val).strip().upper()
+                if not val:
+                    raise HTTPException(400, "Vui lòng chọn ngân hàng")
+            elif attr == "bank_owner":
+                val = str(val).strip().upper()
+            elif attr == "student_discount_percent":
+                val = max(0, min(50, int(val)))
+            setattr(st, attr, val)
+    st.updated_at = datetime.now()
+    db.commit()
+    db.refresh(st)
+    return _settings_out(st)
+
+
+def _topping_out(t: Topping):
+    return {
+        "id": str(t.id),
+        "dbId": t.id,
+        "name": t.name,
+        "price": int(t.price or 0),
+        "available": bool(t.is_available),
+    }
+
+
+@app.get("/api/toppings")
+def list_toppings(available: bool = True, db: Session = Depends(get_db)):
+    q = db.query(Topping)
+    if available:
+        q = q.filter(Topping.is_available.is_(True))
+    return [_topping_out(t) for t in q.order_by(Topping.id).all()]
+
+
+@app.post("/api/admin/toppings", status_code=201)
+def create_topping(payload: dict, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    name = str(payload.get("name") or "").strip()
+    if not name:
+        raise HTTPException(422, "Tên topping là bắt buộc")
+    price = max(0, int(payload.get("price") or 0))
+    t = Topping(name=name, price=price, is_available=bool(payload.get("available", True)))
+    db.add(t)
+    db.commit()
+    db.refresh(t)
+    return _topping_out(t)
+
+
+@app.put("/api/admin/toppings/{topping_id}")
+def update_topping(topping_id: int, payload: dict, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    t = db.get(Topping, topping_id)
+    if not t:
+        raise HTTPException(404, "Không tìm thấy topping")
+    if "name" in payload and str(payload["name"]).strip():
+        t.name = str(payload["name"]).strip()
+    if "price" in payload and payload["price"] is not None:
+        t.price = max(0, int(payload["price"]))
+    if "available" in payload and payload["available"] is not None:
+        t.is_available = bool(payload["available"])
+    db.commit()
+    db.refresh(t)
+    return _topping_out(t)
+
+
+@app.delete("/api/admin/toppings/{topping_id}")
+def delete_topping(topping_id: int, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    t = db.get(Topping, topping_id)
+    if not t:
+        raise HTTPException(404, "Không tìm thấy topping")
+    db.delete(t)
+    db.commit()
+    return {"ok": True}
+
+
 # Phục vụ trực tiếp Frontend trên cùng cổng (đặt cuối file để ưu tiên /api/*)
 from pathlib import Path as _Path
 from fastapi.staticfiles import StaticFiles
 
-_fe_dir = _Path(__file__).parent.parent.parent / "blueisland-fe" / "blueisland-fe"
-if _fe_dir.is_dir():
-    app.mount("/", StaticFiles(directory=str(_fe_dir), html=True), name="frontend")
-else:
-    # Fallback: Try the other possible location
-    _fe_dir = _Path(__file__).parent.parent.parent / "blueisland_fe"
+_fe_candidates = [
+    _Path(__file__).parent.parent.parent / "BlueIsland fe",
+    _Path(__file__).parent.parent.parent / "blueisland-fe" / "blueisland-fe",
+    _Path(__file__).parent.parent.parent / "blueisland_fe",
+]
+for _fe_dir in _fe_candidates:
     if _fe_dir.is_dir():
         app.mount("/", StaticFiles(directory=str(_fe_dir), html=True), name="frontend")
+        break
 
