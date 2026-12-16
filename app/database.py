@@ -1,3 +1,4 @@
+import ssl
 # Nhập create_engine để tạo kết nối tới cơ sở dữ liệu
 from sqlalchemy import create_engine
 # Nhập DeclarativeBase (lớp cha cho các bảng Model) và sessionmaker (tạo phiên làm việc với DB)
@@ -11,7 +12,13 @@ from app.config import settings
 if settings.database_url.startswith("sqlite"):
     engine = create_engine(settings.database_url, connect_args={"check_same_thread": False})
 else:
-    engine = create_engine(settings.database_url, pool_pre_ping=True, pool_recycle=1800)
+    connect_args = {}
+    if settings.use_mysql_ssl:
+        ssl_ctx = ssl.create_default_context()
+        ssl_ctx.check_hostname = False
+        ssl_ctx.verify_mode = ssl.CERT_NONE
+        connect_args["ssl"] = ssl_ctx
+    engine = create_engine(settings.database_url, pool_pre_ping=True, pool_recycle=1800, connect_args=connect_args)
 # Tạo nhà máy sinh ra Session (phiên giao dịch DB):
 # - bind=engine: gắn với engine vừa tạo
 # - autoflush=False: không tự động đẩy thay đổi xuống DB trước khi commit

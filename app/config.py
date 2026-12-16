@@ -22,25 +22,43 @@ class Settings(BaseSettings):
     mysql_user: str = "root"
     # Mật khẩu đăng nhập MySQL (để trống nếu không có mật khẩu)
     mysql_password: str = ""
+    # Bật SSL/TLS khi kết nối MySQL cloud (như Aiven MySQL yêu cầu ssl-mode=REQUIRED)
+    mysql_ssl: bool = False
     # Danh sách các domain/port Frontend được phép gọi API này (cách nhau bởi dấu phẩy) để tránh lỗi CORS
     cors_origins: str = "http://127.0.0.1:5500,http://localhost:5500,http://localhost:8080,http://127.0.0.1:8080"
 
     # Cấu hình cho Pydantic: tự động đọc từ file ".env" với mã hóa utf-8, bỏ qua các biến thừa nếu có
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
+    @property
+    def use_mysql_ssl(self) -> bool:
+        import os
+        env_url = os.getenv("DATABASE_URL", "")
+        if "ssl-mode=" in env_url.lower() or "aivencloud.com" in env_url.lower():
+            return True
+        if self.mysql_ssl or "aivencloud.com" in self.mysql_host.lower():
+            return True
+        return False
+
     # Thuộc tính (property) tự động ghép các thông số MySQL thành chuỗi URL kết nối cho SQLAlchemy
     @property
     def database_url(self) -> str:
         import os
-        # Nếu có biến môi trường DATABASE_URL (ví dụ trên Render) thì ưu tiên dùng luôn
-        env_url = os.getenv("DATABASE_URL")
+        from urllib.parse import parse_qsl, quote_plus, urlencode, urlsplit, urlunsplit
+        # Nếu có biến môi trường DATABASE_URL (ví dụ Aiven Service URI trên Render) thì ưu tiên dùng luôn
+        env_url = os.getenv("DATABASE_URL", "").strip()
         if env_url:
-            return env_url
+            if env_url.startswith("mysql://"):
+                env_url = "mysql+pymysql://" + env_url[len("mysql://"):]
+            # Gỡ tham số ssl-mode khỏi query string vì PyMySQL truyền SSL qua connect_args
+            parts = urlsplit(env_url)
+            q = [(k, v) for k, v in parse_qsl(parts.query) if k.lower() != "ssl-mode"]
+            if parts.scheme.startswith("mysql") and not any(k.lower() == "charset" for k, _ in q):
+                q.append(("charset", "utf8mb4"))
+            return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(q), parts.fragment))
         # Nếu đang chạy trên Render mà chưa cấu hình MYSQL_HOST thì tự động dùng SQLite để deploy chạy được ngay
         if os.getenv("RENDER") and not os.getenv("MYSQL_HOST"):
             return "sqlite:///./blueisland.db"
-        # Nhập quote_plus để mã hóa các ký tự đặc biệt trong username/password (như @, /, :) tránh làm hỏng URL
-        from urllib.parse import quote_plus
         # Trả về chuỗi kết nối theo chuẩn: mysql+pymysql://user:pass@host:port/db_name?charset=utf8mb4 (hỗ trợ tiếng Việt có dấu & emoji)
         return (f"mysql+pymysql://{quote_plus(self.mysql_user)}:{quote_plus(self.mysql_password)}"
                 f"@{self.mysql_host}:{self.mysql_port}/{self.mysql_database}?charset=utf8mb4")
