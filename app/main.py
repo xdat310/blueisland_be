@@ -1,6 +1,7 @@
 import json
+import math
 import re
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Optional
 from uuid import uuid4
 from fastapi import Depends, FastAPI, HTTPException, Query
@@ -121,12 +122,14 @@ def delete_product(product_id: int, db: Session = Depends(get_db), _: User = Dep
 
 @app.post("/api/orders", status_code=201)
 def create_order(payload: OrderInput, db: Session = Depends(get_db), user: Optional[User] = Depends(optional_current_user)):
+    if payload.order_type not in ("dine-in", "takeaway") or payload.payment_method not in ("cash", "transfer"):
+        raise HTTPException(422, "Loại đơn hoặc phương thức thanh toán không hợp lệ")
     if user is None or user.role == "customer":
         st_info = _store_open_status(_get_or_create_settings(db))
         if not st_info["isOpen"]:
             raise HTTPException(400, st_info["reason"])
-    if payload.order_type not in ("dine-in", "takeaway") or payload.payment_method not in ("cash", "transfer"):
-        raise HTTPException(422, "Loại đơn hoặc phương thức thanh toán không hợp lệ")
+        if payload.order_type == "takeaway" and not st_info["canOrderTakeaway"]:
+            raise HTTPException(400, st_info["takeawayClosedReason"] or "Hiện quán không nhận đơn online")
     ids = {line.product_id for line in payload.items}
     products = {p.id: p for p in db.query(Product).filter(Product.id.in_(ids), Product.is_available.is_(True)).all()}
     if len(products) != len(ids): raise HTTPException(400, "Có món không tồn tại hoặc đã ngừng bán")
@@ -493,41 +496,92 @@ def _to_mins(hm: str) -> int:
     return int(h) * 60 + int(m)
 
 
+VN_TZ = timezone(timedelta(hours=7))
+NEAR_CLOSE_MINUTES = 30
+
+
 def _store_open_status(st: StoreSetting):
     wk_open, wk_close = _parse_hour_range(st.open_hours, ("07:00", "21:30"))
     sun_open, sun_close = _parse_hour_range(st.sunday_hours, ("08:00", "21:00"))
-    now = datetime.now()
+    now = datetime.now(VN_TZ)
     is_sun = now.weekday() == 6
     open_str, close_str = (sun_open, sun_close) if is_sun else (wk_open, wk_close)
     next_day_open = wk_open if is_sun else (sun_open if now.weekday() == 5 else wk_open)
 
+    oh, om = map(int, open_str.split(":"))
+    ch, cm = map(int, close_str.split(":"))
+    open_dt = now.replace(hour=oh, minute=om, second=0, microsecond=0)
+    close_dt = now.replace(hour=ch, minute=cm, second=0, microsecond=0)
+    server_time_ms = int(now.timestamp() * 1000)
+    open_at_ms = int(open_dt.timestamp() * 1000)
+    close_at_ms = int(close_dt.timestamp() * 1000)
+    today_hours = f"{open_str} – {close_str}"
+
     if not getattr(st, "is_accepting_orders", True):
+        msg = "Quán hiện đang tạm ngừng nhận đơn online. Vui lòng quay lại sau!"
         return {
             "isOpen": False,
+            "isPaused": True,
+            "isNearClose": False,
+            "remainingSeconds": 0,
+            "nearCloseMinutes": NEAR_CLOSE_MINUTES,
+            "canOrderDineIn": False,
+            "canOrderTakeaway": False,
             "openTime": open_str,
             "closeTime": close_str,
+            "todayHours": today_hours,
+            "isSunday": is_sun,
             "nextOpen": open_str,
-            "reason": "Quán hiện đang tạm ngừng nhận đơn online. Vui lòng quay lại sau!",
+            "serverTimeMs": server_time_ms,
+            "openAtMs": open_at_ms,
+            "closeAtMs": close_at_ms,
+            "reason": msg,
+            "takeawayClosedReason": msg,
         }
 
-    now_mins = now.hour * 60 + now.minute
-    open_mins = _to_mins(open_str)
-    close_mins = _to_mins(close_str)
-    if open_mins <= now_mins < close_mins:
+    if open_dt <= now < close_dt:
+        remaining_secs = max(1, int(math.ceil((close_dt - now).total_seconds())))
+        is_near_close = remaining_secs <= NEAR_CLOSE_MINUTES * 60
         return {
             "isOpen": True,
+            "isPaused": False,
+            "isNearClose": is_near_close,
+            "remainingSeconds": remaining_secs,
+            "nearCloseMinutes": NEAR_CLOSE_MINUTES,
+            "canOrderDineIn": True,
+            "canOrderTakeaway": not is_near_close,
             "openTime": open_str,
             "closeTime": close_str,
+            "todayHours": today_hours,
+            "isSunday": is_sun,
             "nextOpen": open_str,
+            "serverTimeMs": server_time_ms,
+            "openAtMs": open_at_ms,
+            "closeAtMs": close_at_ms,
             "reason": "",
+            "takeawayClosedReason": "Hiện quán không nhận đơn online" if is_near_close else "",
         }
-    next_open = open_str if now_mins < open_mins else next_day_open
+
+    next_open = open_str if now < open_dt else next_day_open
+    closed_msg = "Quán hiện đã đóng cửa. Vui lòng quay lại sau!"
     return {
         "isOpen": False,
+        "isPaused": False,
+        "isNearClose": False,
+        "remainingSeconds": 0,
+        "nearCloseMinutes": NEAR_CLOSE_MINUTES,
+        "canOrderDineIn": False,
+        "canOrderTakeaway": False,
         "openTime": open_str,
         "closeTime": close_str,
+        "todayHours": today_hours,
+        "isSunday": is_sun,
         "nextOpen": next_open,
-        "reason": f"Quán hiện đã đóng cửa (giờ mở cửa: {open_str} – {close_str}). Vui lòng quay lại lúc {next_open}!",
+        "serverTimeMs": server_time_ms,
+        "openAtMs": open_at_ms,
+        "closeAtMs": close_at_ms,
+        "reason": closed_msg,
+        "takeawayClosedReason": closed_msg,
     }
 
 
@@ -542,7 +596,22 @@ def _settings_out(st: StoreSetting):
         "sundayHours": st.sunday_hours,
         "isAcceptingOrders": bool(getattr(st, "is_accepting_orders", True)),
         "isStoreOpen": status["isOpen"],
+        "isPaused": status["isPaused"],
+        "isNearClose": status["isNearClose"],
+        "remainingSeconds": status["remainingSeconds"],
+        "nearCloseMinutes": status["nearCloseMinutes"],
+        "canOrderDineIn": status["canOrderDineIn"],
+        "canOrderTakeaway": status["canOrderTakeaway"],
+        "todayOpenTime": status["openTime"],
+        "todayCloseTime": status["closeTime"],
+        "todayHours": status["todayHours"],
+        "isSunday": status["isSunday"],
+        "nextOpen": status["nextOpen"],
+        "serverTimeMs": status["serverTimeMs"],
+        "openAtMs": status["openAtMs"],
+        "closeAtMs": status["closeAtMs"],
         "closedReason": status["reason"],
+        "takeawayClosedReason": status["takeawayClosedReason"],
         "tableCount": st.table_count,
         "sizeLSurcharge": st.size_l_surcharge,
         "studentDiscountEnabled": st.student_discount_enabled,
