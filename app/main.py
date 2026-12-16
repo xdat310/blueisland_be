@@ -1,4 +1,5 @@
 import json
+import re
 from datetime import date, datetime, time, timedelta
 from typing import Optional
 from uuid import uuid4
@@ -10,7 +11,7 @@ from app.config import settings
 from app.database import Base, SessionLocal, engine, get_db
 from app.models import CafeOrder, Category, OrderItem, Product, StaffShift, StoreSetting, Topping, User
 from app.schemas import LoginInput, OrderInput, ProductInput, StatusInput, TokenOut, UserOut
-from app.security import current_user, make_token, optional_current_user, require_admin, verify_password, hash_password
+from app.security import current_user, make_token, optional_current_user, require_admin, require_staff, verify_password, hash_password
 from app.seed import seed_database
 
 app = FastAPI(title=settings.app_name, version="1.0.0", description="API quản lý quán café BlueIsland")
@@ -120,6 +121,10 @@ def delete_product(product_id: int, db: Session = Depends(get_db), _: User = Dep
 
 @app.post("/api/orders", status_code=201)
 def create_order(payload: OrderInput, db: Session = Depends(get_db), user: Optional[User] = Depends(optional_current_user)):
+    if user is None or user.role == "customer":
+        st_info = _store_open_status(_get_or_create_settings(db))
+        if not st_info["isOpen"]:
+            raise HTTPException(400, st_info["reason"])
     if payload.order_type not in ("dine-in", "takeaway") or payload.payment_method not in ("cash", "transfer"):
         raise HTTPException(422, "Loại đơn hoặc phương thức thanh toán không hợp lệ")
     ids = {line.product_id for line in payload.items}
@@ -153,7 +158,7 @@ def create_order(payload: OrderInput, db: Session = Depends(get_db), user: Optio
 
 @app.get("/api/orders")
 def list_orders(status: Optional[str] = None, from_date: Optional[date] = None, to_date: Optional[date] = None,
-                db: Session = Depends(get_db), _: User = Depends(current_user)):
+                db: Session = Depends(get_db), _: User = Depends(require_staff)):
     q = db.query(CafeOrder).options(joinedload(CafeOrder.staff), joinedload(CafeOrder.items)).order_by(CafeOrder.created_at.desc())
     if status: q = q.filter(CafeOrder.status == status)
     if from_date: q = q.filter(CafeOrder.created_at >= datetime.combine(from_date, time.min))
@@ -171,7 +176,7 @@ def track_orders(codes: str = Query(default="", max_length=1000), db: Session = 
 
 
 @app.patch("/api/orders/{order_id}/status")
-def set_order_status(order_id: int, payload: StatusInput, db: Session = Depends(get_db), user: User = Depends(current_user)):
+def set_order_status(order_id: int, payload: StatusInput, db: Session = Depends(get_db), user: User = Depends(require_staff)):
     allowed = {"waiting", "preparing", "ready", "completed", "cancelled"}
     if payload.status not in allowed: raise HTTPException(422, "Trạng thái không hợp lệ")
     o = db.query(CafeOrder).options(joinedload(CafeOrder.staff), joinedload(CafeOrder.items)).get(order_id)
@@ -225,7 +230,19 @@ def top_products(limit: int = Query(default=10, ge=1, le=50), db: Session = Depe
 
 @app.get("/api/admin/staff")
 def list_staff(db: Session = Depends(get_db), _: User = Depends(require_admin)):
-    return [{"id": u.id, "username": u.username, "full_name": u.full_name, "email": u.email, "role": u.role, "employee_code": u.employee_code, "is_active": u.is_active, "salary": int(u.salary or 0)} for u in db.query(User).order_by(User.id).all()]
+    return [
+        {
+            "id": u.id,
+            "username": u.username,
+            "full_name": u.full_name,
+            "email": u.email,
+            "role": u.role,
+            "employee_code": u.employee_code,
+            "is_active": u.is_active,
+            "salary": None if u.role == "admin" else int(u.salary or 0),
+        }
+        for u in db.query(User).order_by(User.id).all()
+    ]
 
 
 @app.post("/api/admin/staff", status_code=201)
@@ -234,16 +251,19 @@ def create_staff(payload: dict, db: Session = Depends(get_db), _: User = Depends
     if any(not payload.get(k) for k in required): raise HTTPException(422, "username, full_name và password là bắt buộc")
     if payload.get("role", "staff") not in ("admin", "staff"): raise HTTPException(422, "role phải là admin hoặc staff")
     if db.query(User).filter_by(username=payload["username"]).first(): raise HTTPException(409, "Tên đăng nhập đã tồn tại")
-    salary_val = max(0, int(payload.get("salary") or 0))
-    u = User(username=payload["username"], full_name=payload["full_name"], email=payload.get("email"), employee_code=payload.get("employee_code"), role=payload.get("role", "staff"), salary=salary_val, password_hash=hash_password(payload["password"]))
+    role_val = payload.get("role", "staff")
+    salary_val = 0 if role_val == "admin" else max(0, int(payload.get("salary") or 0))
+    u = User(username=payload["username"], full_name=payload["full_name"], email=payload.get("email"), employee_code=payload.get("employee_code"), role=role_val, salary=salary_val, password_hash=hash_password(payload["password"]))
     db.add(u); db.commit(); db.refresh(u)
-    return {"id": u.id, "username": u.username, "full_name": u.full_name, "role": u.role, "employee_code": u.employee_code, "salary": int(u.salary or 0)}
+    return {"id": u.id, "username": u.username, "full_name": u.full_name, "role": u.role, "employee_code": u.employee_code, "salary": None if u.role == "admin" else int(u.salary or 0)}
 
 
 @app.patch("/api/admin/staff/{user_id}/active")
-def set_staff_active(user_id: int, active: bool, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+def set_staff_active(user_id: int, active: bool, db: Session = Depends(get_db), admin_user: User = Depends(require_admin)):
     u = db.get(User, user_id)
     if not u: raise HTTPException(404, "Không tìm thấy tài khoản")
+    if not active and (u.id == admin_user.id or u.role == "admin"):
+        raise HTTPException(400, "Không thể khoá tài khoản quản trị viên")
     u.is_active = active; db.commit()
     return {"id": u.id, "is_active": u.is_active}
 
@@ -257,6 +277,8 @@ def update_staff(user_id: int, payload: dict, db: Session = Depends(get_db), _: 
     if "email" in payload:
         u.email = str(payload["email"]).strip() or None
     if "salary" in payload and payload["salary"] is not None:
+        if u.role == "admin":
+            raise HTTPException(400, "Không áp dụng mức lương theo giờ cho tài khoản quản trị viên")
         try:
             u.salary = max(0, int(payload["salary"]))
         except (TypeError, ValueError):
@@ -276,7 +298,7 @@ def update_staff(user_id: int, payload: dict, db: Session = Depends(get_db), _: 
         "role": u.role,
         "employee_code": u.employee_code,
         "is_active": u.is_active,
-        "salary": int(u.salary or 0),
+        "salary": None if u.role == "admin" else int(u.salary or 0),
     }
 
 
@@ -365,25 +387,26 @@ def list_customer_orders(db: Session = Depends(get_db), user: User = Depends(cur
     return [order_out(o) for o in rows]
 
 @app.post("/api/staff/shifts/close", status_code=201)
-def close_staff_shift(payload: dict, db: Session = Depends(get_db), user: User = Depends(current_user)):
-    ended_at = datetime.now()
+def close_staff_shift(payload: dict, db: Session = Depends(get_db), user: User = Depends(require_staff)):
+    ended_at = datetime.now().replace(microsecond=0)
     ts = payload.get("started_at_ts")
     if ts:
         try:
-            started_at = datetime.fromtimestamp(float(ts) / 1000.0)
+            started_at = datetime.fromtimestamp(float(ts) / 1000.0).replace(microsecond=0)
         except Exception:
             started_at = datetime.combine(date.today(), time.min)
     else:
         started_at = datetime.combine(date.today(), time.min)
 
     # Đếm đơn trong khung giờ ca: đơn do nhân viên này tạo + đơn khách đặt (khách vãng lai / khách đăng nhập)
+    # Cộng biên 1 giây ở hai đầu để tránh MySQL DATETIME(0) làm tròn giây làm rơi đơn vừa tạo.
     other_staff_ids = [
         uid for (uid,) in db.query(User.id).filter(User.role.in_(("staff", "admin")), User.id != user.id).all()
     ]
     q = db.query(CafeOrder).filter(
         CafeOrder.status != "cancelled",
-        CafeOrder.created_at >= started_at,
-        CafeOrder.created_at <= ended_at,
+        CafeOrder.created_at >= started_at - timedelta(seconds=1),
+        CafeOrder.created_at <= ended_at + timedelta(seconds=1),
     )
     if other_staff_ids:
         q = q.filter((CafeOrder.staff_id.is_(None)) | (~CafeOrder.staff_id.in_(other_staff_ids)))
@@ -457,7 +480,59 @@ def _get_or_create_settings(db: Session) -> StoreSetting:
     return st
 
 
+def _parse_hour_range(text: str, default_range=("07:00", "21:30")):
+    m = re.search(r"(\d{1,2}):(\d{2})\s*[-–]\s*(\d{1,2}):(\d{2})", str(text or ""))
+    if not m:
+        return default_range
+    oh, om, ch, cm = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+    return (f"{oh:02d}:{om:02d}", f"{ch:02d}:{cm:02d}")
+
+
+def _to_mins(hm: str) -> int:
+    h, m = hm.split(":")
+    return int(h) * 60 + int(m)
+
+
+def _store_open_status(st: StoreSetting):
+    wk_open, wk_close = _parse_hour_range(st.open_hours, ("07:00", "21:30"))
+    sun_open, sun_close = _parse_hour_range(st.sunday_hours, ("08:00", "21:00"))
+    now = datetime.now()
+    is_sun = now.weekday() == 6
+    open_str, close_str = (sun_open, sun_close) if is_sun else (wk_open, wk_close)
+    next_day_open = wk_open if is_sun else (sun_open if now.weekday() == 5 else wk_open)
+
+    if not getattr(st, "is_accepting_orders", True):
+        return {
+            "isOpen": False,
+            "openTime": open_str,
+            "closeTime": close_str,
+            "nextOpen": open_str,
+            "reason": "Quán hiện đang tạm ngừng nhận đơn online. Vui lòng quay lại sau!",
+        }
+
+    now_mins = now.hour * 60 + now.minute
+    open_mins = _to_mins(open_str)
+    close_mins = _to_mins(close_str)
+    if open_mins <= now_mins < close_mins:
+        return {
+            "isOpen": True,
+            "openTime": open_str,
+            "closeTime": close_str,
+            "nextOpen": open_str,
+            "reason": "",
+        }
+    next_open = open_str if now_mins < open_mins else next_day_open
+    return {
+        "isOpen": False,
+        "openTime": open_str,
+        "closeTime": close_str,
+        "nextOpen": next_open,
+        "reason": f"Quán hiện đã đóng cửa (giờ mở cửa: {open_str} – {close_str}). Vui lòng quay lại lúc {next_open}!",
+    }
+
+
 def _settings_out(st: StoreSetting):
+    status = _store_open_status(st)
     return {
         "storeName": st.store_name,
         "address": st.address,
@@ -465,6 +540,9 @@ def _settings_out(st: StoreSetting):
         "email": st.email,
         "openHours": st.open_hours,
         "sundayHours": st.sunday_hours,
+        "isAcceptingOrders": bool(getattr(st, "is_accepting_orders", True)),
+        "isStoreOpen": status["isOpen"],
+        "closedReason": status["reason"],
         "tableCount": st.table_count,
         "sizeLSurcharge": st.size_l_surcharge,
         "studentDiscountEnabled": st.student_discount_enabled,
@@ -491,6 +569,7 @@ def update_admin_settings(payload: dict, db: Session = Depends(get_db), _: User 
         "email": "email",
         "openHours": "open_hours",
         "sundayHours": "sunday_hours",
+        "isAcceptingOrders": "is_accepting_orders",
         "tableCount": "table_count",
         "sizeLSurcharge": "size_l_surcharge",
         "studentDiscountEnabled": "student_discount_enabled",

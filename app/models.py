@@ -97,6 +97,7 @@ class StoreSetting(Base):
     email: Mapped[str] = mapped_column(String(120), default="tlu@blueisland.vn")
     open_hours: Mapped[str] = mapped_column(String(120), default="07:00 - 21:30")
     sunday_hours: Mapped[str] = mapped_column(String(120), default="08:00 - 21:00")
+    is_accepting_orders: Mapped[bool] = mapped_column(Boolean, default=True)
     table_count: Mapped[int] = mapped_column(Integer, default=15)
     size_l_surcharge: Mapped[int] = mapped_column(Integer, default=5000)
     student_discount_enabled: Mapped[bool] = mapped_column(Boolean, default=True)

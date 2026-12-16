@@ -60,6 +60,12 @@ def optional_current_user(token: Optional[str] = Depends(oauth2_optional), db: S
     return user
 
 
+def require_staff(user: User = Depends(current_user)) -> User:
+    if user.role not in ("staff", "admin"):
+        raise HTTPException(status_code=403, detail="Chức năng chỉ dành cho nhân viên hoặc quản trị viên")
+    return user
+
+
 def require_admin(user: User = Depends(current_user)) -> User:
     if user.role != "admin":
         raise HTTPException(status_code=403, detail="Chức năng chỉ dành cho quản trị viên")
