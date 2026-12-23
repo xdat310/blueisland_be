@@ -116,3 +116,16 @@ class Topping(Base):
     price: Mapped[int] = mapped_column(Integer, default=0)
     is_available: Mapped[bool] = mapped_column(Boolean, default=True)
 
+
+class Review(Base):
+    __tablename__ = "reviews"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    user_name: Mapped[str] = mapped_column(String(120))
+    user_role: Mapped[str] = mapped_column(String(80), default="Thành viên BlueIsland")
+    rating: Mapped[int] = mapped_column(Integer, default=5)
+    content: Mapped[str] = mapped_column(Text)
+    is_visible: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, server_default=func.now(), index=True)
+
+

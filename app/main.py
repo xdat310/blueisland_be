@@ -10,7 +10,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
 from app.config import settings
 from app.database import Base, SessionLocal, engine, get_db
-from app.models import CafeOrder, Category, OrderItem, Product, StaffShift, StoreSetting, Topping, User
+from app.models import CafeOrder, Category, OrderItem, Product, Review, StaffShift, StoreSetting, Topping, User
 from app.schemas import LoginInput, OrderInput, ProductInput, StatusInput, TokenOut, UserOut
 from app.security import current_user, make_token, optional_current_user, require_admin, require_staff, verify_password, hash_password
 from app.seed import seed_database
@@ -313,6 +313,7 @@ def delete_staff(user_id: int, db: Session = Depends(get_db), admin_user: User =
     if u.id == admin_user.id or u.role == "admin":
         raise HTTPException(400, "Không thể xoá tài khoản quản trị viên")
     db.query(CafeOrder).filter(CafeOrder.staff_id == u.id).update({CafeOrder.staff_id: None})
+    db.query(Review).filter(Review.user_id == u.id).update({Review.user_id: None})
     db.query(StaffShift).filter(StaffShift.staff_id == u.id).delete()
     db.delete(u)
     db.commit()
@@ -723,6 +724,102 @@ def delete_topping(topping_id: int, db: Session = Depends(get_db), _: User = Dep
     if not t:
         raise HTTPException(404, "Không tìm thấy topping")
     db.delete(t)
+    db.commit()
+    return {"ok": True}
+
+
+def _review_out(r: Review):
+    return {
+        "id": str(r.id),
+        "dbId": r.id,
+        "userId": r.user_id,
+        "name": r.user_name,
+        "userName": r.user_name,
+        "role": r.user_role or "Thành viên BlueIsland",
+        "userRole": r.user_role or "Thành viên BlueIsland",
+        "rating": int(r.rating or 5),
+        "content": r.content,
+        "comment": r.content,
+        "visible": bool(r.is_visible),
+        "createdAt": r.created_at.isoformat() if r.created_at else None,
+    }
+
+
+@app.get("/api/reviews")
+def list_public_reviews(db: Session = Depends(get_db)):
+    rows = (
+        db.query(Review)
+        .filter(Review.is_visible.is_(True))
+        .order_by(Review.created_at.desc(), Review.id.desc())
+        .limit(100)
+        .all()
+    )
+    return [_review_out(r) for r in rows]
+
+
+@app.post("/api/reviews", status_code=201)
+def create_review(payload: dict, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    content = str(payload.get("content") or payload.get("comment") or "").strip()
+    if not content:
+        raise HTTPException(422, "Vui lòng nhập nội dung đánh giá")
+    if len(content) > 1000:
+        raise HTTPException(422, "Nội dung đánh giá tối đa 1000 ký tự")
+    try:
+        rating = int(payload.get("rating", 5))
+    except (TypeError, ValueError):
+        raise HTTPException(422, "Số sao đánh giá không hợp lệ")
+    if rating < 1 or rating > 5:
+        raise HTTPException(422, "Số sao đánh giá phải từ 1 đến 5")
+
+    if user.role == "admin":
+        role_label = "Quản trị viên"
+    elif user.role == "staff":
+        role_label = f"Nhân viên ({user.employee_code or user.username.upper()})"
+    else:
+        role_label = str(payload.get("userRole") or "Thành viên BlueIsland").strip()[:80] or "Thành viên BlueIsland"
+
+    r = Review(
+        user_id=user.id,
+        user_name=user.full_name or user.username,
+        user_role=role_label,
+        rating=rating,
+        content=content,
+        is_visible=True,
+    )
+    db.add(r)
+    db.commit()
+    db.refresh(r)
+    return _review_out(r)
+
+
+@app.get("/api/admin/reviews")
+def list_admin_reviews(rating: Optional[int] = Query(default=None, ge=1, le=5), db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    q = db.query(Review)
+    if rating is not None:
+        q = q.filter(Review.rating == rating)
+    rows = q.order_by(Review.created_at.desc(), Review.id.desc()).limit(200).all()
+    return [_review_out(r) for r in rows]
+
+
+@app.patch("/api/admin/reviews/{review_id}/visibility")
+def set_review_visibility(review_id: int, payload: dict, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    r = db.get(Review, review_id)
+    if not r:
+        raise HTTPException(404, "Không tìm thấy đánh giá")
+    if "visible" not in payload:
+        raise HTTPException(422, "Thiếu trạng thái hiển thị (visible)")
+    r.is_visible = bool(payload["visible"])
+    db.commit()
+    db.refresh(r)
+    return _review_out(r)
+
+
+@app.delete("/api/admin/reviews/{review_id}")
+def delete_review(review_id: int, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    r = db.get(Review, review_id)
+    if not r:
+        raise HTTPException(404, "Không tìm thấy đánh giá")
+    db.delete(r)
     db.commit()
     return {"ok": True}
 
